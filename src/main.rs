@@ -1,5 +1,7 @@
 mod store;
 mod theme;
+#[cfg(feature = "shot")]
+mod script;
 
 use eframe::egui::{
     self, Align, CentralPanel, Color32, CursorIcon, Frame, Key, Label, Layout, Rect, Response,
@@ -91,6 +93,19 @@ impl App {
         self.dirty = true;
     }
 
+    /// The only way an edit ends: trims, and removes a card whose title was cleared.
+    fn finish_edit(&mut self) {
+        let Some(id) = self.editing.take() else { return };
+        if let Some(t) = self.store.get_mut(id) {
+            t.title = t.title.trim().to_string();
+            t.note = t.note.trim_end().to_string();
+            if t.title.is_empty() {
+                self.store.delete(id);
+            }
+        }
+        self.dirty = true;
+    }
+
     fn apply(&mut self, acts: Vec<Act>) {
         for a in acts {
             match a {
@@ -99,22 +114,16 @@ impl App {
                     self.dirty = true;
                 }
                 Act::Edit(id) => {
+                    if self.editing != Some(id) {
+                        self.finish_edit();
+                    }
                     self.editing = Some(id);
                     self.focus_edit = true;
                     self.adding_sub = None;
                 }
                 Act::StopEdit(id) => {
                     if self.editing == Some(id) {
-                        self.editing = None;
-                        // A card whose title was cleared is a card the user removed.
-                        if let Some(t) = self.store.get_mut(id) {
-                            t.title = t.title.trim().to_string();
-                            t.note = t.note.trim_end().to_string();
-                            if t.title.is_empty() {
-                                self.store.delete(id);
-                            }
-                        }
-                        self.dirty = true;
+                        self.finish_edit();
                     }
                 }
                 Act::Delete(id) => {
@@ -128,7 +137,7 @@ impl App {
                     self.adding_sub = Some(id);
                     self.sub_title.clear();
                     self.focus_sub = true;
-                    self.editing = None;
+                    self.finish_edit();
                 }
             }
         }
@@ -136,6 +145,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(feature = "shot")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        script::inject(self.frames, raw);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let nothing_focused = ctx.memory(|m| m.focused().is_none());
@@ -143,9 +157,7 @@ impl eframe::App for App {
             self.focus_composer = true;
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if let Some(id) = self.editing {
-                self.apply(vec![Act::StopEdit(id)]);
-            }
+            self.finish_edit();
             self.adding_sub = None;
         }
 
@@ -344,13 +356,16 @@ impl App {
                     let task = &mut self.store.tasks[idx];
                     if editing {
                         let focus = std::mem::take(&mut self.focus_edit);
-                        if edit_fields(ui, &mut task.title, &mut task.note, FS_TITLE, focus) {
-                            self.dirty = true;
+                        let (changed, enter) =
+                            edit_fields(ui, &mut task.title, &mut task.note, FS_TITLE, focus);
+                        self.dirty |= changed;
+                        if enter {
+                            acts.push(Act::StopEdit(id));
                         }
                         ui.add_space(s(1.0));
                         ui.horizontal(|ui| {
                             ui.add_space(-CTRL_PAD_X); // optical: label aligns with the text column
-                            if ghost_button(ui, "Apagar", DANGER).clicked() {
+                            if ghost_button(ui, "Apagar", DANGER, CTRL_RADIUS).clicked() {
                                 acts.push(Act::Delete(id));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -408,18 +423,21 @@ impl App {
             ui.ctx().request_repaint();
         }
 
-        // Hover action: add a sub-card (only on open top-level cards).
-        if !done && (hovered || editing) {
+        // Hover action: add a sub-card (only on open top-level cards). The hit area is
+        // registered every frame so the first click lands; it is painted only on hover.
+        if !done {
             let r = Rect::from_min_size(
                 pos2(rect.right() - CARD_PAD - HIT, rect.top() + CARD_PAD - (HIT - LH_TITLE) / 2.0),
                 vec2(HIT, HIT),
             );
             let b = ui.interact(r, ui.make_persistent_id(("add-sub", id)), Sense::click());
-            let p = ui.painter();
-            if b.hovered() {
-                p.rect_filled(r, theme::r(CTRL_RADIUS), SUB);
+            if hovered || editing || b.hovered() {
+                let p = ui.painter();
+                if b.hovered() {
+                    p.rect_filled(r, theme::r(CTRL_RADIUS), SUB);
+                }
+                paint_plus(p, r.center(), 10.0, if b.hovered() { TEXT } else { MUTED });
             }
-            paint_plus(p, r.center(), 10.0, if b.hovered() { TEXT } else { MUTED });
             if b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Adicionar sub-task").clicked() {
                 acts.push(Act::OpenSub(id));
             }
@@ -450,13 +468,16 @@ impl App {
                     let task = &mut self.store.tasks[idx];
                     if editing {
                         let focus = std::mem::take(&mut self.focus_edit);
-                        if edit_fields(ui, &mut task.title, &mut task.note, FS_BODY, focus) {
-                            self.dirty = true;
+                        let (changed, enter) =
+                            edit_fields(ui, &mut task.title, &mut task.note, FS_BODY, focus);
+                        self.dirty |= changed;
+                        if enter {
+                            acts.push(Act::StopEdit(id));
                         }
                         ui.add_space(s(1.0));
                         ui.horizontal(|ui| {
                             ui.add_space(-CTRL_PAD_X); // optical: label aligns with the text column
-                            if ghost_button(ui, "Apagar", DANGER).clicked() {
+                            if ghost_button(ui, "Apagar", DANGER, concentric(SUB_RADIUS, SUB_PAD)).clicked() {
                                 acts.push(Act::Delete(id));
                             }
                         });
@@ -500,6 +521,8 @@ impl App {
                 plus_glyph(ui, CHECK_D_SUB, LH_BODY, MUTED);
                 let t = ui.add(
                     TextEdit::singleline(&mut self.sub_title)
+                        // Stable id: the list above grows on every Enter, and focus must stay here.
+                        .id(ui.make_persistent_id(("sub-composer", parent)))
                         .frame(Frame::NONE)
                         .margin(m(0.0))
                         .font(medium(FS_BODY))
@@ -532,7 +555,7 @@ impl App {
     fn shot(&mut self, ctx: &egui::Context) {
         let Ok(path) = std::env::var("TASKS_SHOT") else { return };
         self.frames += 1;
-        if self.frames == 5 {
+        if self.frames == script::last_frame() + 3 {
             ctx.request_screenshot(move |img| {
                 let [w, h] = img.resolution();
                 let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
@@ -567,7 +590,8 @@ fn text_button(ui: &mut Ui, text: RichText) -> Response {
         .on_hover_cursor(CursorIcon::Text)
 }
 
-fn edit_fields(ui: &mut Ui, title: &mut String, note: &mut String, size: f32, focus: bool) -> bool {
+/// Returns (changed, enter pressed in the title).
+fn edit_fields(ui: &mut Ui, title: &mut String, note: &mut String, size: f32, focus: bool) -> (bool, bool) {
     let t = ui.add(
         TextEdit::singleline(title)
             .frame(Frame::NONE)
@@ -590,15 +614,17 @@ fn edit_fields(ui: &mut Ui, title: &mut String, note: &mut String, size: f32, fo
             .desired_rows(1)
             .desired_width(f32::INFINITY),
     );
-    t.changed() || n.changed()
+    let enter = t.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    (t.changed() || n.changed(), enter)
 }
 
-fn ghost_button(ui: &mut Ui, label: &str, color: Color32) -> Response {
+/// `radius` follows the container: `concentric(container_radius, container_pad)`.
+fn ghost_button(ui: &mut Ui, label: &str, color: Color32, radius: f32) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).font(medium(FS_CAPTION)).color(color))
             .fill(Color32::TRANSPARENT)
             .min_size(vec2(0.0, s(6.0))) // 24 = 16 line + 2 × 4 padding
-            .corner_radius(r(CTRL_RADIUS)),
+            .corner_radius(r(radius)),
     )
     .on_hover_cursor(CursorIcon::PointingHand)
 }
