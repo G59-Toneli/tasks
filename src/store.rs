@@ -29,6 +29,9 @@ pub struct Store {
     pub next_id: u64,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// UI preference: dark mode.
+    #[serde(default)]
+    pub dark: bool,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -116,8 +119,8 @@ impl Store {
         }
     }
 
-    /// Deletes a card and all its sub-cards.
-    pub fn delete(&mut self, id: u64) {
+    /// Deletes a card and all its sub-cards. Returns what was removed, for undo.
+    pub fn delete(&mut self, id: u64) -> Vec<Task> {
         let mut doomed = vec![id];
         let mut i = 0;
         while i < doomed.len() {
@@ -125,7 +128,16 @@ impl Store {
             doomed.extend(self.tasks.iter().filter(|t| t.parent == Some(p)).map(|t| t.id));
             i += 1;
         }
-        self.tasks.retain(|t| !doomed.contains(&t.id));
+        let (gone, keep): (Vec<Task>, Vec<Task>) =
+            std::mem::take(&mut self.tasks).into_iter().partition(|t| doomed.contains(&t.id));
+        self.tasks = keep;
+        gone
+    }
+
+    /// Puts back what `delete` removed.
+    pub fn restore(&mut self, tasks: Vec<Task>) {
+        self.tasks.extend(tasks);
+        self.tasks.sort_by_key(|t| t.id);
     }
 }
 
@@ -166,9 +178,12 @@ mod tests {
         assert!(!s.get_mut(a).unwrap().done);
         assert!(s.get_mut(b).unwrap().done);
 
-        // Deleting a card deletes its sub-cards.
-        s.delete(a);
+        // Deleting a card deletes its sub-cards; undo brings both back.
+        let gone = s.delete(a);
         assert!(s.tasks.is_empty());
+        s.restore(gone);
+        assert_eq!(s.tasks.len(), 2);
+        s.delete(a);
 
         // An unreadable file is moved aside, never overwritten.
         fs::write(&s.path, b"{not json").unwrap();

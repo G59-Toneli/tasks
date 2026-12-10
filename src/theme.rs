@@ -24,6 +24,7 @@ pub const FS_TITLE: f32 = 15.0; // line 20
 pub const FS_H1: f32 = 28.0; // line 32, Apple large-title size
 pub const H1_TRACKING: f32 = -0.6; // Inter wants ~-2% tracking at display sizes
 pub const LH_BODY: f32 = s(5.0); // 20
+pub const LH_H1: f32 = s(8.0); // 32
 
 // ── Layout ───────────────────────────────────────────────────────────────
 pub const PAGE_MARGIN_X: f32 = s(6.0); // 24
@@ -59,30 +60,69 @@ pub const CHECK_GAP: f32 = s(3.0); // 12 → text column at 32
 pub const CHECK_D_SUB: f32 = 16.0; // 13 × 1.3 ≈ 16
 pub const CHECK_GAP_SUB: f32 = s(2.0); // 8 → text column at 24
 pub const HIT: f32 = s(6.0); // 24: minimum hit target inside dense rows
+/// Primary/ghost buttons inside a card: body line + 2 × CTRL_PAD_Y = 28.
+pub const BTN_H: f32 = LH_BODY + 2.0 * CTRL_PAD_Y;
+/// Free-standing round icon button (theme toggle): same height as the large title line.
+pub const ICON_BTN: f32 = LH_H1; // 32 → radius 16 (a circle: nothing encloses it)
+/// Keycap hint: one body line tall, radius concentric with the card it sits in.
+pub const KEYCAP: f32 = LH_BODY; // 20
+// Toast: pill. height = body line + 2 × 8, radius = height / 2.
+pub const TOAST_PAD_X: f32 = s(4.0); // 16
+pub const TOAST_PAD_Y: f32 = s(2.0); // 8
+pub const TOAST_RADIUS: f32 = (LH_BODY + 2.0 * TOAST_PAD_Y) / 2.0; // 18
 
-// ── Color: Apple monochrome. Three anchors, every other tone sits between them. ──
-// Anchors: white #FFFFFF, paper gray #F5F5F7, ink #1D1D1F (from apple.com).
-// Sub-tones are Apple's own steps between paper and ink.
-pub const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const PAPER: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
-pub const INK: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1F);
-pub const INK_2: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x73); // secondary text
-pub const INK_3: Color32 = Color32::from_rgb(0x86, 0x86, 0x8B); // tertiary text, hints
-pub const LINE: Color32 = Color32::from_rgb(0xD2, 0xD2, 0xD7); // strokes, focus ring
-pub const FILL: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xED); // pressed / hovered fill
+// ── Color: Apple monochrome, light and dark. ─────────────────────────────
+// Light anchors: white #FFFFFF, paper #F5F5F7, ink #1D1D1F (apple.com).
+// Dark mirrors them: page #000000, tile #1D1D1F, text #F5F5F7.
+// Every other tone is one of Apple's own gray steps between the anchors.
+pub struct Palette {
+    pub bg: Color32,       // page
+    pub card: Color32,     // tile on the page
+    pub sub: Color32,      // sub-card inside a tile: one tone step away
+    pub text: Color32,     // primary text, "done" fill, primary button
+    pub on_text: Color32,  // content drawn on `text` (tick, primary label)
+    pub muted: Color32,    // secondary text
+    pub faint: Color32,    // tertiary text, hints
+    pub line: Color32,     // strokes, focus ring, open checkbox
+    pub fill: Color32,     // hovered / pressed fill
+}
 
-// Roles (what the UI code asks for).
-pub const BG: Color32 = PAPER;
-pub const CARD: Color32 = WHITE; // white on paper: separation by tone, no border, no shadow
-pub const CARD_HOVER: Color32 = WHITE;
-pub const SUB: Color32 = PAPER; // sub-cards read as inset into the white card
-pub const BORDER: Color32 = Color32::TRANSPARENT;
-pub const BORDER_FOCUS: Color32 = LINE;
-pub const TEXT: Color32 = INK;
-pub const MUTED: Color32 = INK_2;
-pub const FAINT: Color32 = INK_3;
-pub const ACCENT: Color32 = INK; // "done" is a filled ink circle: no hue anywhere
-pub const DANGER: Color32 = INK_2; // destructive stays quiet; it lives only in edit mode
+pub const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+    card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    sub: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+    text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+    on_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    muted: Color32::from_rgb(0x6E, 0x6E, 0x73),
+    faint: Color32::from_rgb(0x86, 0x86, 0x8B),
+    line: Color32::from_rgb(0xD2, 0xD2, 0xD7),
+    fill: Color32::from_rgb(0xE8, 0xE8, 0xED),
+};
+
+pub const DARK: Palette = Palette {
+    bg: Color32::from_rgb(0x00, 0x00, 0x00),
+    card: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+    sub: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+    text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+    on_text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+    muted: Color32::from_rgb(0xA1, 0xA1, 0xA6),
+    faint: Color32::from_rgb(0x6E, 0x6E, 0x73),
+    line: Color32::from_rgb(0x42, 0x42, 0x45),
+    fill: Color32::from_rgb(0x33, 0x33, 0x36),
+};
+
+static IS_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_dark(dark: bool) {
+    IS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn is_dark() -> bool {
+    IS_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The active palette.
+pub fn p() -> &'static Palette {
+    if is_dark() { &DARK } else { &LIGHT }
+}
 
 pub const HAIRLINE: f32 = 1.0;
 
@@ -127,7 +167,8 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// Overrides every egui default that would otherwise inject off-grid values.
 pub fn apply(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::light());
+    let c = p();
+    ctx.set_visuals(if is_dark() { egui::Visuals::dark() } else { egui::Visuals::light() });
     ctx.all_styles_mut(|st| {
         use egui::TextStyle::*;
         st.text_styles = [
@@ -155,29 +196,29 @@ pub fn apply(ctx: &egui::Context) {
 
         let v = &mut st.visuals;
         v.override_text_color = None;
-        v.panel_fill = BG;
-        v.window_fill = CARD;
-        v.extreme_bg_color = CARD;
-        v.faint_bg_color = SUB;
+        v.panel_fill = c.bg;
+        v.window_fill = c.card;
+        v.extreme_bg_color = c.card;
+        v.faint_bg_color = c.sub;
         v.window_corner_radius = r(CARD_RADIUS);
         v.menu_corner_radius = r(CARD_RADIUS);
-        v.window_stroke = Stroke::new(HAIRLINE, LINE);
+        v.window_stroke = Stroke::new(HAIRLINE, c.line);
         v.window_shadow = egui::Shadow::NONE;
         v.popup_shadow = egui::Shadow::NONE;
         v.selection = Selection {
-            bg_fill: FILL,
-            stroke: Stroke::new(HAIRLINE, TEXT),
+            bg_fill: c.fill,
+            stroke: Stroke::new(HAIRLINE, c.text),
         };
-        v.text_cursor.stroke = Stroke::new(1.5, TEXT);
-        v.hyperlink_color = ACCENT;
+        v.text_cursor.stroke = Stroke::new(1.5, c.text);
+        v.hyperlink_color = c.text;
 
         let w = &mut v.widgets;
         for (state, fill, stroke, fg) in [
-            (&mut w.noninteractive, Color32::TRANSPARENT, Stroke::NONE, MUTED),
-            (&mut w.inactive, Color32::TRANSPARENT, Stroke::NONE, MUTED),
-            (&mut w.hovered, FILL, Stroke::NONE, TEXT),
-            (&mut w.active, LINE, Stroke::NONE, TEXT),
-            (&mut w.open, FILL, Stroke::NONE, TEXT),
+            (&mut w.noninteractive, Color32::TRANSPARENT, Stroke::NONE, c.muted),
+            (&mut w.inactive, Color32::TRANSPARENT, Stroke::NONE, c.muted),
+            (&mut w.hovered, c.fill, Stroke::NONE, c.text),
+            (&mut w.active, c.line, Stroke::NONE, c.text),
+            (&mut w.open, c.fill, Stroke::NONE, c.text),
         ] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;

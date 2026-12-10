@@ -45,6 +45,12 @@ pub fn inject(frame: u32, raw: &mut RawInput) {
                 modifiers: Modifiers::default(),
             });
         }
+        ("move", 0) => {
+            let mut it = arg.split_whitespace().map(|v| v.parse::<f32>().unwrap());
+            raw.events.push(Event::PointerMoved(pos2(it.next().unwrap(), it.next().unwrap())));
+        }
+        // Real time passes: frames in this mode can run faster than wall-clock animations.
+        ("sleep", 0) => std::thread::sleep(std::time::Duration::from_millis(arg.parse().unwrap())),
         ("text", 0) => raw.events.push(Event::Text(arg.to_string())),
         ("key", 0 | 1) => {
             let k = Key::from_name(arg).unwrap_or_else(|| panic!("unknown key {arg}"));
