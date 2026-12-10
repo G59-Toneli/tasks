@@ -4,8 +4,8 @@
 //! - Control height: `line_height + 2 * vertical_padding`.
 //! - Button horizontal padding: `3 * vertical_padding` (optical balance for short labels).
 //! - Concentric radius: `inner_radius = outer_radius - padding` (never below `MIN_RADIUS`).
-//! - Type: modular scale with ratio ~1.125 around a 13 pt body; line height = size * ~1.5
-//!   rounded to the 4 pt grid.
+//! - Type: Inter (closest open match to SF Pro). Body 13, title 15, large title 28;
+//!   line height = size * ~1.5 rounded to the 4 pt grid, tighter for display.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, Vec2, style::Selection,
@@ -21,7 +21,8 @@ pub const fn s(n: f32) -> f32 {
 pub const FS_CAPTION: f32 = 12.0; // line 16
 pub const FS_BODY: f32 = 13.0; // line 20
 pub const FS_TITLE: f32 = 15.0; // line 20
-pub const FS_H1: f32 = 22.0; // line 28
+pub const FS_H1: f32 = 28.0; // line 32, Apple large-title size
+pub const H1_TRACKING: f32 = -0.6; // Inter wants ~-2% tracking at display sizes
 pub const LH_BODY: f32 = s(5.0); // 20
 
 // ── Layout ───────────────────────────────────────────────────────────────
@@ -59,18 +60,29 @@ pub const CHECK_D_SUB: f32 = 16.0; // 13 × 1.3 ≈ 16
 pub const CHECK_GAP_SUB: f32 = s(2.0); // 8 → text column at 24
 pub const HIT: f32 = s(6.0); // 24: minimum hit target inside dense rows
 
-// ── Color (dark, zinc/Linear-like neutrals, one accent) ──────────────────
-pub const BG: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0D);
-pub const CARD: Color32 = Color32::from_rgb(0x16, 0x16, 0x19);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x19, 0x19, 0x1D);
-pub const SUB: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x23);
-pub const BORDER: Color32 = Color32::from_rgb(0x24, 0x24, 0x29);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(0x34, 0x34, 0x3B);
-pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xED, 0xEF);
-pub const MUTED: Color32 = Color32::from_rgb(0x8A, 0x8F, 0x98);
-pub const FAINT: Color32 = Color32::from_rgb(0x5A, 0x5D, 0x66);
-pub const ACCENT: Color32 = Color32::from_rgb(0x5E, 0x6A, 0xD2);
-pub const DANGER: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
+// ── Color: Apple monochrome. Three anchors, every other tone sits between them. ──
+// Anchors: white #FFFFFF, paper gray #F5F5F7, ink #1D1D1F (from apple.com).
+// Sub-tones are Apple's own steps between paper and ink.
+pub const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const PAPER: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF7);
+pub const INK: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1F);
+pub const INK_2: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x73); // secondary text
+pub const INK_3: Color32 = Color32::from_rgb(0x86, 0x86, 0x8B); // tertiary text, hints
+pub const LINE: Color32 = Color32::from_rgb(0xD2, 0xD2, 0xD7); // strokes, focus ring
+pub const FILL: Color32 = Color32::from_rgb(0xE8, 0xE8, 0xED); // pressed / hovered fill
+
+// Roles (what the UI code asks for).
+pub const BG: Color32 = PAPER;
+pub const CARD: Color32 = WHITE; // white on paper: separation by tone, no border, no shadow
+pub const CARD_HOVER: Color32 = WHITE;
+pub const SUB: Color32 = PAPER; // sub-cards read as inset into the white card
+pub const BORDER: Color32 = Color32::TRANSPARENT;
+pub const BORDER_FOCUS: Color32 = LINE;
+pub const TEXT: Color32 = INK;
+pub const MUTED: Color32 = INK_2;
+pub const FAINT: Color32 = INK_3;
+pub const ACCENT: Color32 = INK; // "done" is a filled ink circle: no hue anywhere
+pub const DANGER: Color32 = INK_2; // destructive stays quiet; it lives only in edit mode
 
 pub const HAIRLINE: f32 = 1.0;
 
@@ -90,48 +102,32 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
-/// Loads static Lato weights from the system (nothing embedded in the binary).
-/// Falls back to egui's built-in font if the files are missing.
+/// Inter, embedded (OFL, see assets/fonts/Inter-LICENSE.txt): the app looks the same
+/// on any machine. egui's built-in fonts stay as fallback for missing glyphs.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let dir = "/usr/share/fonts/truetype/lato/";
-    let mut load = |key: &str, file: &str| -> bool {
-        match std::fs::read(format!("{dir}{file}")) {
-            Ok(bytes) => {
-                fonts
-                    .font_data
-                    .insert(key.into(), egui::FontData::from_owned(bytes).into());
-                true
-            }
-            Err(_) => false,
-        }
-    };
-    let has_reg = load("lato-regular", "Lato-Regular.ttf");
-    let has_med = load("lato-medium", "Lato-Medium.ttf");
-    let has_semi = load("lato-semibold", "Lato-Semibold.ttf");
-
+    for (key, bytes) in [
+        ("inter-regular", &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..]),
+        ("inter-medium", &include_bytes!("../assets/fonts/Inter-Medium.ttf")[..]),
+        ("inter-semibold", &include_bytes!("../assets/fonts/Inter-SemiBold.ttf")[..]),
+    ] {
+        fonts.font_data.insert(key.into(), egui::FontData::from_static(bytes).into());
+    }
     let fallback = fonts.families[&FontFamily::Proportional].clone();
-    let family = |primary: Option<&str>| {
-        let mut v: Vec<String> = primary.map(|p| vec![p.to_string()]).unwrap_or_default();
+    let family = |primary: &str| {
+        let mut v = vec![primary.to_string()];
         v.extend(fallback.iter().cloned());
         v
     };
-    let reg = has_reg.then_some("lato-regular");
-    fonts.families.insert(FontFamily::Proportional, family(reg));
-    fonts.families.insert(
-        FontFamily::Name("medium".into()),
-        family(if has_med { Some("lato-medium") } else { reg }),
-    );
-    fonts.families.insert(
-        FontFamily::Name("semibold".into()),
-        family(if has_semi { Some("lato-semibold") } else { reg }),
-    );
+    fonts.families.insert(FontFamily::Proportional, family("inter-regular"));
+    fonts.families.insert(FontFamily::Name("medium".into()), family("inter-medium"));
+    fonts.families.insert(FontFamily::Name("semibold".into()), family("inter-semibold"));
     ctx.set_fonts(fonts);
 }
 
 /// Overrides every egui default that would otherwise inject off-grid values.
 pub fn apply(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
+    ctx.set_visuals(egui::Visuals::light());
     ctx.all_styles_mut(|st| {
         use egui::TextStyle::*;
         st.text_styles = [
@@ -165,11 +161,11 @@ pub fn apply(ctx: &egui::Context) {
         v.faint_bg_color = SUB;
         v.window_corner_radius = r(CARD_RADIUS);
         v.menu_corner_radius = r(CARD_RADIUS);
-        v.window_stroke = Stroke::new(HAIRLINE, BORDER);
+        v.window_stroke = Stroke::new(HAIRLINE, LINE);
         v.window_shadow = egui::Shadow::NONE;
         v.popup_shadow = egui::Shadow::NONE;
         v.selection = Selection {
-            bg_fill: ACCENT.gamma_multiply(0.45),
+            bg_fill: FILL,
             stroke: Stroke::new(HAIRLINE, TEXT),
         };
         v.text_cursor.stroke = Stroke::new(1.5, TEXT);
@@ -179,9 +175,9 @@ pub fn apply(ctx: &egui::Context) {
         for (state, fill, stroke, fg) in [
             (&mut w.noninteractive, Color32::TRANSPARENT, Stroke::NONE, MUTED),
             (&mut w.inactive, Color32::TRANSPARENT, Stroke::NONE, MUTED),
-            (&mut w.hovered, SUB, Stroke::NONE, TEXT),
-            (&mut w.active, BORDER, Stroke::NONE, TEXT),
-            (&mut w.open, SUB, Stroke::NONE, TEXT),
+            (&mut w.hovered, FILL, Stroke::NONE, TEXT),
+            (&mut w.active, LINE, Stroke::NONE, TEXT),
+            (&mut w.open, FILL, Stroke::NONE, TEXT),
         ] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;

@@ -4,7 +4,7 @@ mod theme;
 mod script;
 
 use eframe::egui::{
-    self, Align, CentralPanel, Color32, CursorIcon, Frame, Key, Label, Layout, Rect, Response,
+    self, CentralPanel, Color32, CursorIcon, Frame, Key, Label, Rect, Response,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
 use store::Store;
@@ -221,10 +221,10 @@ impl App {
         // ── Header ──
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = s(2.0);
-            ui.label(RichText::new("Tasks").font(semibold(FS_H1)).color(TEXT));
-            ui.label(RichText::new(open.len().to_string()).font(regular(FS_H1)).color(FAINT));
+            ui.label(RichText::new("Tasks").font(semibold(FS_H1)).extra_letter_spacing(H1_TRACKING).color(TEXT));
+            ui.label(RichText::new(open.len().to_string()).font(regular(FS_H1)).extra_letter_spacing(H1_TRACKING).color(LINE));
         });
-        ui.add_space(s(4.0));
+        ui.add_space(s(6.0));
 
         // ── Composer ──
         self.composer(ui);
@@ -269,7 +269,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(CHECK_GAP, s(1.0));
             ui.horizontal_top(|ui| {
-                plus_glyph(ui, CHECK_D, LH_TITLE, if focused { MUTED } else { FAINT });
+                plus_glyph(ui, CHECK_D, LH_TITLE, if focused { FAINT } else { LINE });
                 ui.vertical(|ui| {
                     let t = ui.add(
                         TextEdit::singleline(&mut self.new_title)
@@ -305,12 +305,6 @@ impl App {
                             self.create();
                             ui.memory_mut(|m| m.request_focus(title_id));
                         }
-                        ui.add_space(s(2.0));
-                        ui.label(
-                            RichText::new("Enter cria  ·  Tab vai para a descrição  ·  Ctrl+Enter cria da descrição")
-                                .font(regular(FS_CAPTION))
-                                .color(FAINT),
-                        );
                     }
                 });
             });
@@ -368,24 +362,18 @@ impl App {
                             if ghost_button(ui, "Apagar", DANGER, CTRL_RADIUS).clicked() {
                                 acts.push(Act::Delete(id));
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("Esc fecha").font(regular(FS_CAPTION)).color(FAINT));
-                            });
                         });
                     } else {
-                        let mut title = RichText::new(&task.title)
+                        let title = RichText::new(&task.title)
                             .font(semibold(FS_TITLE))
                             .line_height(Some(LH_TITLE))
-                            .color(if done { MUTED } else { TEXT });
-                        if done {
-                            title = title.strikethrough();
-                        }
+                            .color(if done { FAINT } else { TEXT });
                         let mut clicked = text_button(ui, title).clicked();
                         if !task.note.is_empty() {
                             let note = RichText::new(&task.note)
                                 .font(regular(FS_BODY))
                                 .line_height(Some(LH_BODY))
-                                .color(if done { FAINT } else { MUTED });
+                                .color(if done { LINE } else { MUTED });
                             clicked |= text_button(ui, note).clicked();
                         }
                         if !subs.is_empty() {
@@ -434,11 +422,11 @@ impl App {
             if hovered || editing || b.hovered() {
                 let p = ui.painter();
                 if b.hovered() {
-                    p.rect_filled(r, theme::r(CTRL_RADIUS), SUB);
+                    p.rect_filled(r, theme::r(CTRL_RADIUS), FILL);
                 }
-                paint_plus(p, r.center(), 10.0, if b.hovered() { TEXT } else { MUTED });
+                paint_plus(p, r.center(), 10.0, if b.hovered() { TEXT } else { FAINT });
             }
-            if b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Adicionar sub-task").clicked() {
+            if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 acts.push(Act::OpenSub(id));
             }
         }
@@ -482,19 +470,16 @@ impl App {
                             }
                         });
                     } else {
-                        let mut title = RichText::new(&task.title)
+                        let title = RichText::new(&task.title)
                             .font(medium(FS_BODY))
                             .line_height(Some(LH_BODY))
                             .color(if done { FAINT } else { TEXT });
-                        if done {
-                            title = title.strikethrough();
-                        }
                         let mut clicked = text_button(ui, title).clicked();
                         if !task.note.is_empty() {
                             let note = RichText::new(&task.note)
                                 .font(regular(FS_CAPTION))
                                 .line_height(Some(s(4.0)))
-                                .color(if done { FAINT } else { MUTED });
+                                .color(if done { LINE } else { MUTED });
                             clicked |= text_button(ui, note).clicked();
                         }
                         if clicked {
@@ -518,7 +503,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CHECK_GAP_SUB;
-                plus_glyph(ui, CHECK_D_SUB, LH_BODY, MUTED);
+                plus_glyph(ui, CHECK_D_SUB, LH_BODY, FAINT);
                 let t = ui.add(
                     TextEdit::singleline(&mut self.sub_title)
                         // Stable id: the list above grows on every Enter, and focus must stay here.
@@ -639,10 +624,10 @@ fn check(ui: &mut Ui, done: bool, d: f32, row_h: f32) -> Response {
         p.circle_filled(c, d / 2.0, ACCENT);
         paint_tick(p, c, d, Color32::WHITE);
     } else {
-        let col = if hovered { MUTED } else { FAINT };
+        let col = if hovered { FAINT } else { LINE };
         p.circle_stroke(c, d / 2.0 - 0.75, Stroke::new(1.5, col));
         if hovered {
-            paint_tick(p, c, d, FAINT);
+            paint_tick(p, c, d, LINE);
         }
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
