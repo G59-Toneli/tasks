@@ -69,6 +69,10 @@ pub const KEYCAP: f32 = LH_BODY; // 20
 // Toast: pill. height = body line + 2 × 8, radius = height / 2.
 pub const TOAST_PAD_X: f32 = s(4.0); // 16
 pub const TOAST_PAD_Y: f32 = s(2.0); // 8
+/// Menus: items keep CTRL_RADIUS; the menu is concentric around them.
+pub const MENU_PAD: f32 = s(1.0); // 4
+pub const MENU_RADIUS: f32 = CTRL_RADIUS + MENU_PAD; // 10
+pub const MENU_W: f32 = 220.0;
 pub const TOAST_RADIUS: f32 = (LH_BODY + 2.0 * TOAST_PAD_Y) / 2.0; // 18
 
 // ── Color: Apple monochrome, light and dark. ─────────────────────────────
@@ -187,7 +191,8 @@ pub fn apply(ctx: &egui::Context) {
         // buttons still get `line + 2 × CTRL_PAD_Y` from their padding.
         sp.interact_size = Vec2::new(HIT, LH_BODY);
         sp.window_margin = m(CARD_PAD);
-        sp.menu_margin = m(SUB_PAD);
+        sp.menu_margin = m(MENU_PAD);
+        sp.menu_spacing = 0.0;
         sp.indent = s(4.0);
         sp.icon_width = CHECK_D_SUB;
         sp.icon_spacing = s(2.0);
@@ -201,10 +206,16 @@ pub fn apply(ctx: &egui::Context) {
         v.extreme_bg_color = c.card;
         v.faint_bg_color = c.sub;
         v.window_corner_radius = r(CARD_RADIUS);
-        v.menu_corner_radius = r(CARD_RADIUS);
+        v.menu_corner_radius = r(MENU_RADIUS);
         v.window_stroke = Stroke::new(HAIRLINE, c.line);
         v.window_shadow = egui::Shadow::NONE;
-        v.popup_shadow = egui::Shadow::NONE;
+        // Floating surfaces get the only shadow in the app: they sit above the page.
+        v.popup_shadow = egui::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(if is_dark() { 140 } else { 28 }),
+        };
         v.selection = Selection {
             bg_fill: c.fill,
             stroke: Stroke::new(HAIRLINE, c.text),
@@ -213,6 +224,7 @@ pub fn apply(ctx: &egui::Context) {
         v.hyperlink_color = c.text;
 
         let w = &mut v.widgets;
+        let hairline_sep = Stroke::new(HAIRLINE, c.fill);
         for (state, fill, stroke, fg) in [
             (&mut w.noninteractive, Color32::TRANSPARENT, Stroke::NONE, c.muted),
             (&mut w.inactive, Color32::TRANSPARENT, Stroke::NONE, c.muted),
@@ -227,5 +239,7 @@ pub fn apply(ctx: &egui::Context) {
             state.corner_radius = r(CTRL_RADIUS);
             state.expansion = 0.0;
         }
+        // Separators draw with the non-interactive stroke.
+        w.noninteractive.bg_stroke = hairline_sep;
     });
 }

@@ -2,7 +2,8 @@
 //! runs one step every `GAP` frames, so flows can be tested end-to-end without a human.
 use eframe::egui::{Event, Key, Modifiers, PointerButton, RawInput, pos2};
 
-const START: u32 = 3;
+// Let the window settle (Wayland configures size during the first frames).
+const START: u32 = 30;
 const GAP: u32 = 4;
 
 fn steps() -> Vec<String> {
@@ -19,6 +20,13 @@ pub fn last_frame() -> u32 {
 }
 
 pub fn inject(frame: u32, raw: &mut RawInput) {
+    if steps().is_empty() {
+        return;
+    }
+    // The real mouse may cross the test window: drop its events so only the script points.
+    raw.events.retain(|e| {
+        !matches!(e, Event::PointerMoved(_) | Event::PointerGone | Event::PointerButton { .. })
+    });
     if frame < START {
         return;
     }
@@ -34,13 +42,13 @@ pub fn inject(frame: u32, raw: &mut RawInput) {
         modifiers: Modifiers::default(),
     };
     match (cmd, phase) {
-        ("click", 0 | 1) => {
+        ("click" | "rclick", 0 | 1) => {
             let mut it = arg.split_whitespace().map(|v| v.parse::<f32>().unwrap());
             let pos = pos2(it.next().unwrap(), it.next().unwrap());
             raw.events.push(Event::PointerMoved(pos));
             raw.events.push(Event::PointerButton {
                 pos,
-                button: PointerButton::Primary,
+                button: if cmd == "rclick" { PointerButton::Secondary } else { PointerButton::Primary },
                 pressed: phase == 0,
                 modifiers: Modifiers::default(),
             });

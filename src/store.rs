@@ -134,6 +134,29 @@ impl Store {
         gone
     }
 
+    /// Makes `id` a sub-card of `parent`, or a main card with `None`.
+    /// Nesting is one level deep: the target must be a main card, and a card that already
+    /// has sub-cards cannot become one. Returns false when the move is not allowed.
+    pub fn set_parent(&mut self, id: u64, parent: Option<u64>) -> bool {
+        if let Some(p) = parent {
+            let target_ok = p != id && self.tasks.iter().any(|t| t.id == p && t.parent.is_none());
+            if !target_ok || self.has_children(id) {
+                return false;
+            }
+        }
+        match self.get_mut(id) {
+            Some(t) => {
+                t.parent = parent;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn has_children(&self, id: u64) -> bool {
+        self.tasks.iter().any(|t| t.parent == Some(id))
+    }
+
     /// Puts back what `delete` removed.
     pub fn restore(&mut self, tasks: Vec<Task>) {
         self.tasks.extend(tasks);
@@ -184,6 +207,20 @@ mod tests {
         s.restore(gone);
         assert_eq!(s.tasks.len(), 2);
         s.delete(a);
+
+        // Moving: a main card becomes a sub-card, and back; nesting stays one level deep.
+        let x = s.add("X".into(), String::new(), None);
+        let y = s.add("Y".into(), String::new(), None);
+        let z = s.add("Z".into(), String::new(), Some(y));
+        assert!(s.set_parent(x, Some(y)));
+        assert_eq!(s.get_mut(x).unwrap().parent, Some(y));
+        assert!(!s.set_parent(y, Some(x)), "a card with sub-cards cannot become one");
+        assert!(!s.set_parent(z, Some(x)), "a sub-card cannot be a parent");
+        assert!(!s.set_parent(x, Some(x)));
+        assert!(s.set_parent(x, None));
+        assert_eq!(s.get_mut(x).unwrap().parent, None);
+        assert!(s.set_parent(z, Some(x)), "a sub-card can move to another card");
+        s.tasks.clear();
 
         // An unreadable file is moved aside, never overwritten.
         fs::write(&s.path, b"{not json").unwrap();

@@ -4,7 +4,7 @@ mod theme;
 mod script;
 
 use eframe::egui::{
-    self, Align, Align2, Area, CentralPanel, Color32, CursorIcon, Frame, Id, Key, Label, Layout,
+    self, Align, Align2, Area, TextWrapMode, UiBuilder, CentralPanel, Color32, CursorIcon, Frame, Id, Key, Label, Layout,
     Order, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
 use std::collections::HashMap;
@@ -46,6 +46,17 @@ enum Act {
     StopEdit(u64),
     Delete(u64),
     OpenSub(u64),
+    Move(u64, Option<u64>),
+}
+
+/// What the right-click menu needs to know about a card, computed before drawing it.
+struct MenuInfo {
+    id: u64,
+    done: bool,
+    parent: Option<u64>,
+    has_children: bool,
+    /// Main open cards it can move into: (id, title).
+    targets: Vec<(u64, String)>,
 }
 
 struct App {
@@ -187,6 +198,15 @@ impl App {
                     self.undo = Some((gone, now));
                     self.dirty = true;
                 }
+                Act::Move(id, parent) => {
+                    if self.editing == Some(id) {
+                        self.finish_edit();
+                    }
+                    if self.store.set_parent(id, parent) {
+                        self.appeared.insert(id, now);
+                        self.dirty = true;
+                    }
+                }
                 Act::OpenSub(id) => {
                     self.finish_edit();
                     self.adding_sub = Some(id);
@@ -194,6 +214,26 @@ impl App {
                     self.focus_sub = true;
                 }
             }
+        }
+    }
+
+    fn menu_info(&self, id: u64) -> MenuInfo {
+        let t = self.store.tasks.iter().find(|t| t.id == id);
+        let parent = t.and_then(|t| t.parent);
+        let mut targets: Vec<(u64, String)> = self
+            .store
+            .tasks
+            .iter()
+            .filter(|o| o.parent.is_none() && !o.done && o.id != id && Some(o.id) != parent)
+            .map(|o| (o.id, o.title.clone()))
+            .collect();
+        targets.sort_unstable_by(|a, b| b.0.cmp(&a.0)); // same order as the list
+        MenuInfo {
+            id,
+            done: t.is_some_and(|t| t.done),
+            parent,
+            has_children: self.store.has_children(id),
+            targets,
         }
     }
 
@@ -229,6 +269,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
         let now = ctx.input(|i| i.time);
         if is_dark() != self.store.dark {
             set_dark(self.store.dark);
@@ -540,13 +581,16 @@ impl App {
             opacity = 1.0 - out;
         }
 
-        let resp = ui.scope(|ui| {
+        let info = self.menu_info(id);
+        let resp = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
             ui.set_opacity(opacity);
             card_frame(if editing { c.line } else { Color32::TRANSPARENT }, c.card).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = CHECK_GAP;
-                    if check(ui, shown_done, CHECK_D, LH_TITLE, true).clicked() {
+                    let ck = check(ui, shown_done, CHECK_D, LH_TITLE, true);
+                    attach_menu(&ck, &info, acts);
+                    if ck.clicked() {
                         acts.push(Act::Toggle(id));
                     }
                     ui.vertical(|ui| {
@@ -571,13 +615,17 @@ impl App {
                                 .font(semibold(FS_TITLE))
                                 .line_height(Some(LH_TITLE))
                                 .color(if shown_done { c.faint } else { c.text });
-                            let mut clicked = text_button(ui, title).clicked();
+                            let tr = text_button(ui, title);
+                            attach_menu(&tr, &info, acts);
+                            let mut clicked = tr.clicked();
                             if !task.note.is_empty() {
                                 let note = RichText::new(&task.note)
                                     .font(regular(FS_BODY))
                                     .line_height(Some(LH_BODY))
                                     .color(if shown_done { c.line } else { c.muted });
-                                clicked |= text_button(ui, note).clicked();
+                                let nr = text_button(ui, note);
+                                attach_menu(&nr, &info, acts);
+                                clicked |= nr.clicked();
                             }
                             if !subs.is_empty() {
                                 ui.label(
@@ -608,6 +656,7 @@ impl App {
             })
         });
 
+        attach_menu(&resp.response, &info, acts);
         let rect = resp.inner.response.rect;
         let hovered = ui.rect_contains_pointer(rect);
 
@@ -644,12 +693,15 @@ impl App {
         let Some(idx) = self.store.tasks.iter().position(|t| t.id == id) else { return };
         let c = p();
         let editing = self.editing == Some(id);
-        let resp = sub_frame().show(ui, |ui| {
+        let info = self.menu_info(id);
+        let outer = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| { sub_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CHECK_GAP_SUB;
                 let done = self.store.tasks[idx].done;
-                if check(ui, done, CHECK_D_SUB, LH_BODY, true).clicked() {
+                let ck = check(ui, done, CHECK_D_SUB, LH_BODY, true);
+                attach_menu(&ck, &info, acts);
+                if ck.clicked() {
                     acts.push(Act::Toggle(id));
                 }
                 ui.vertical(|ui| {
@@ -670,13 +722,17 @@ impl App {
                             .font(medium(FS_BODY))
                             .line_height(Some(LH_BODY))
                             .color(if done { c.faint } else { c.text });
-                        let mut clicked = text_button(ui, title).clicked();
+                        let tr = text_button(ui, title);
+                            attach_menu(&tr, &info, acts);
+                            let mut clicked = tr.clicked();
                         if !task.note.is_empty() {
                             let note = RichText::new(&task.note)
                                 .font(regular(FS_CAPTION))
                                 .line_height(Some(s(4.0)))
                                 .color(if done { c.line } else { c.muted });
-                            clicked |= text_button(ui, note).clicked();
+                            let nr = text_button(ui, note);
+                                attach_menu(&nr, &info, acts);
+                                clicked |= nr.clicked();
                         }
                         if clicked {
                             acts.push(Act::Edit(id));
@@ -684,7 +740,9 @@ impl App {
                     }
                 });
             });
-        });
+        }) });
+        attach_menu(&outer.response, &info, acts);
+        let resp = outer.inner;
         if editing && ui.input(|i| i.pointer.any_pressed()) {
             if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
                 if !resp.response.rect.contains(pp) {
@@ -789,6 +847,72 @@ impl App {
 }
 
 // ── Components ───────────────────────────────────────────────────────────
+
+/// Right-click menu for a card or sub-card. Attached to every part of the card that takes
+/// clicks (container, title, description, checkbox), so a right-click anywhere opens it.
+fn attach_menu(resp: &Response, info: &MenuInfo, acts: &mut Vec<Act>) {
+    resp.context_menu(|ui| {
+        let c = p();
+        ui.set_min_width(MENU_W);
+        ui.set_max_width(MENU_W);
+        menu_rhythm(ui);
+        let id = info.id;
+        if menu_item(ui, if info.done { "Reabrir" } else { "Concluir" }) {
+            acts.push(Act::Toggle(id));
+        }
+        if menu_item(ui, "Editar") {
+            acts.push(Act::Edit(id));
+        }
+        if info.parent.is_none() && !info.done && menu_item(ui, "Adicionar sub-task") {
+            acts.push(Act::OpenSub(id));
+        }
+        if !info.done || info.parent.is_some() {
+            if info.parent.is_some() && menu_item(ui, "Tornar card principal") {
+                acts.push(Act::Move(id, None));
+            }
+            // One level deep: a card that has sub-tasks cannot go inside another.
+            let can = !info.has_children && !info.targets.is_empty();
+            let label = if info.parent.is_some() { "Mover para outro card" } else { "Mover para dentro de" };
+            ui.add_enabled_ui(can, |ui| {
+                ui.menu_button(RichText::new(label).font(regular(FS_BODY)).color(c.text), |ui| {
+                    ui.set_min_width(MENU_W);
+                    ui.set_max_width(MENU_W);
+                    menu_rhythm(ui);
+                    for (tid, title) in &info.targets {
+                        if menu_item(ui, title) {
+                            acts.push(Act::Move(id, Some(*tid)));
+                        }
+                    }
+                });
+            });
+        }
+        ui.add(egui::Separator::default().spacing(s(2.0)));
+        if menu_item(ui, "Excluir") {
+            acts.push(Act::Delete(id));
+        }
+    });
+}
+
+/// Rows touch (hover fill marks the row); every row, submenu included, is BTN_H tall.
+fn menu_rhythm(ui: &mut Ui) {
+    ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+    let sp = ui.spacing_mut();
+    sp.item_spacing.y = 0.0;
+    sp.interact_size.y = BTN_H;
+}
+
+fn menu_item(ui: &mut Ui, label: &str) -> bool {
+    let b = ui.add(
+        egui::Button::new(RichText::new(label).font(regular(FS_BODY)).color(p().text))
+            .min_size(vec2(ui.available_width(), BTN_H)),
+    );
+    if b.clicked() {
+        ui.close();
+        true
+    } else {
+        false
+    }
+}
 
 fn card_frame(border: Color32, fill: Color32) -> Frame {
     Frame::new()
