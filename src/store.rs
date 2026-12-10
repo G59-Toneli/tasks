@@ -1,0 +1,184 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Task {
+    pub id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub done: bool,
+    /// `Some(id)` makes this a sub-card of `id`.
+    #[serde(default)]
+    pub parent: Option<u64>,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub done_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Store {
+    #[serde(default)]
+    pub next_id: u64,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn data_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("TASKS_DATA") {
+        return p.into();
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("tasks").join("tasks.json")
+}
+
+impl Store {
+    pub fn load() -> Self {
+        let path = data_path();
+        let mut store = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Store>(&bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Never overwrite a file we could not read: move it aside.
+                    let aside = path.with_extension(format!("corrupt-{}.json", now()));
+                    let _ = fs::rename(&path, &aside);
+                    eprintln!("tasks: {} is invalid ({e}); moved to {}", path.display(), aside.display());
+                    Store::default()
+                }
+            },
+            Err(_) => Store::default(),
+        };
+        let max = store.tasks.iter().map(|t| t.id).max().unwrap_or(0);
+        store.next_id = store.next_id.max(max + 1);
+        store.path = path;
+        store
+    }
+
+    /// Atomic write: temp file + fsync + rename. A crash never leaves a half-written file.
+    pub fn save(&self) {
+        let res = (|| -> std::io::Result<()> {
+            if let Some(dir) = self.path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let tmp = self.path.with_extension("json.tmp");
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &self.path)
+        })();
+        if let Err(e) = res {
+            eprintln!("tasks: save failed: {e}");
+        }
+    }
+
+    pub fn add(&mut self, title: String, note: String, parent: Option<u64>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tasks.push(Task { id, title, note, done: false, parent, created: now(), done_at: 0 });
+        id
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Completing a card completes its sub-cards too: a finished card has no open work.
+    /// Reopening a card reopens only that card.
+    pub fn toggle(&mut self, id: u64) {
+        let Some(t) = self.get_mut(id) else { return };
+        t.done = !t.done;
+        t.done_at = if t.done { now() } else { 0 };
+        if t.done {
+            let ts = t.done_at;
+            for c in self.tasks.iter_mut().filter(|c| c.parent == Some(id) && !c.done) {
+                c.done = true;
+                c.done_at = ts;
+            }
+        }
+    }
+
+    /// Deletes a card and all its sub-cards.
+    pub fn delete(&mut self, id: u64) {
+        let mut doomed = vec![id];
+        let mut i = 0;
+        while i < doomed.len() {
+            let p = doomed[i];
+            doomed.extend(self.tasks.iter().filter(|t| t.parent == Some(p)).map(|t| t.id));
+            i += 1;
+        }
+        self.tasks.retain(|t| !doomed.contains(&t.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_at(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("tasks-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Store { path: dir.join("tasks.json"), ..Default::default() }
+    }
+
+    fn reload(s: &Store) -> Store {
+        // SAFETY: tests touching TASKS_DATA run in one test to avoid races.
+        unsafe { std::env::set_var("TASKS_DATA", &s.path) };
+        Store::load()
+    }
+
+    #[test]
+    fn persistence_cascade_and_corruption() {
+        // Saved cards come back after a restart, with their sub-cards.
+        let mut s = store_at("roundtrip");
+        let a = s.add("Card".into(), "desc".into(), None);
+        let b = s.add("Sub".into(), String::new(), Some(a));
+        s.save();
+        let l = reload(&s);
+        assert_eq!(l.tasks.len(), 2);
+        assert_eq!(l.tasks[1].parent, Some(a));
+        assert!(l.next_id > b, "new ids never collide with saved ones");
+
+        // Completing a card completes its open sub-cards; reopening leaves them done.
+        let mut s = l;
+        s.toggle(a);
+        assert!(s.tasks.iter().all(|t| t.done));
+        s.toggle(a);
+        assert!(!s.get_mut(a).unwrap().done);
+        assert!(s.get_mut(b).unwrap().done);
+
+        // Deleting a card deletes its sub-cards.
+        s.delete(a);
+        assert!(s.tasks.is_empty());
+
+        // An unreadable file is moved aside, never overwritten.
+        fs::write(&s.path, b"{not json").unwrap();
+        let l = reload(&s);
+        assert!(l.tasks.is_empty());
+        assert!(!l.path.exists());
+        let aside = fs::read_dir(l.path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
+        assert!(aside, "corrupt file kept next to the original");
+    }
+}

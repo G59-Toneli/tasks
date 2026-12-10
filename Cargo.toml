@@ -1,0 +1,23 @@
+[package]
+name = "tasks"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
+# GNOME on Wayland has no server-side title bar: winit draws one (adwaita), and loads libwayland at runtime.
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[features]
+# Dev-only: TASKS_SHOT=out.png renders a few frames, saves a PNG and exits.
+shot = ["dep:image"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
