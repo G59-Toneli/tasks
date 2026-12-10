@@ -21,6 +21,13 @@ pub struct Task {
     pub created: u64,
     #[serde(default)]
     pub done_at: u64,
+    /// Manual order among siblings (main cards, or the sub-cards of one card). Lower comes first.
+    #[serde(default = "unset_rank")]
+    pub rank: f64,
+}
+
+fn unset_rank() -> f64 {
+    f64::NAN
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -70,6 +77,11 @@ impl Store {
             },
             Err(_) => Store::default(),
         };
+        // Files from before manual order: keep the order they showed (main newest first,
+        // sub-cards oldest first).
+        for t in store.tasks.iter_mut().filter(|t| !t.rank.is_finite()) {
+            t.rank = if t.parent.is_none() { -(t.id as f64) } else { t.id as f64 };
+        }
         let max = store.tasks.iter().map(|t| t.id).max().unwrap_or(0);
         store.next_id = store.next_id.max(max + 1);
         store.path = path;
@@ -96,8 +108,57 @@ impl Store {
     pub fn add(&mut self, title: String, note: String, parent: Option<u64>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.tasks.push(Task { id, title, note, done: false, parent, created: now(), done_at: 0 });
+        // New main cards go on top; new sub-cards go at the bottom of their card.
+        let rank = match parent {
+            None => self.first_rank(None) - 1.0,
+            Some(_) => self.last_rank(parent) + 1.0,
+        };
+        self.tasks.push(Task { id, title, note, done: false, parent, created: now(), done_at: 0, rank });
         id
+    }
+
+    fn siblings(&self, parent: Option<u64>) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(move |t| t.parent == parent)
+    }
+    fn first_rank(&self, parent: Option<u64>) -> f64 {
+        self.siblings(parent).map(|t| t.rank).fold(0.0, f64::min)
+    }
+    fn last_rank(&self, parent: Option<u64>) -> f64 {
+        self.siblings(parent).map(|t| t.rank).fold(0.0, f64::max)
+    }
+
+    /// Open siblings in display order (by rank).
+    pub fn ordered(&self, parent: Option<u64>, done: bool) -> Vec<u64> {
+        let mut v: Vec<&Task> = self.siblings(parent).filter(|t| t.done == done).collect();
+        v.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+        v.into_iter().map(|t| t.id).collect()
+    }
+
+    /// Moves `id` under `parent` (None = main card), placed right before `before`,
+    /// or at the end when `before` is None. Same nesting rules as `set_parent`.
+    pub fn move_to(&mut self, id: u64, parent: Option<u64>, before: Option<u64>) -> bool {
+        if !self.set_parent(id, parent) {
+            return false;
+        }
+        let order: Vec<u64> = {
+            let mut v: Vec<&Task> =
+                self.siblings(parent).filter(|t| t.id != id && !t.done).collect();
+            v.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+            v.into_iter().map(|t| t.id).collect()
+        };
+        let rank_of = |s: &Self, x: u64| s.tasks.iter().find(|t| t.id == x).map(|t| t.rank);
+        let rank = match before.and_then(|b| order.iter().position(|x| *x == b)) {
+            Some(0) => rank_of(self, order[0]).unwrap_or(0.0) - 1.0,
+            Some(i) => {
+                let (a, b) = (rank_of(self, order[i - 1]).unwrap(), rank_of(self, order[i]).unwrap());
+                (a + b) / 2.0
+            }
+            None => order.last().and_then(|x| rank_of(self, *x)).unwrap_or(0.0) + 1.0,
+        };
+        if let Some(t) = self.get_mut(id) {
+            t.rank = rank;
+        }
+        true
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Task> {
@@ -220,6 +281,22 @@ mod tests {
         assert!(s.set_parent(x, None));
         assert_eq!(s.get_mut(x).unwrap().parent, None);
         assert!(s.set_parent(z, Some(x)), "a sub-card can move to another card");
+        s.tasks.clear();
+
+        // Manual order: insert before a card, at the end, and into another card's list.
+        let a1 = s.add("A1".into(), String::new(), None);
+        let a2 = s.add("A2".into(), String::new(), None);
+        let a3 = s.add("A3".into(), String::new(), None);
+        assert_eq!(s.ordered(None, false), vec![a3, a2, a1], "new cards go on top");
+        assert!(s.move_to(a3, None, Some(a1)));
+        assert_eq!(s.ordered(None, false), vec![a2, a3, a1]);
+        assert!(s.move_to(a2, None, None));
+        assert_eq!(s.ordered(None, false), vec![a3, a1, a2]);
+        assert!(s.move_to(a2, Some(a1), None), "drop into a card");
+        let b = s.add("B".into(), String::new(), Some(a1));
+        assert!(s.move_to(b, Some(a1), Some(a2)));
+        assert_eq!(s.ordered(Some(a1), false), vec![b, a2]);
+        assert!(!s.move_to(a1, Some(a3), None), "a card with sub-cards stays a main card");
         s.tasks.clear();
 
         // An unreadable file is moved aside, never overwritten.

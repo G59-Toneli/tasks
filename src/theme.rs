@@ -73,6 +73,8 @@ pub const TOAST_PAD_Y: f32 = s(2.0); // 8
 pub const MENU_PAD: f32 = s(1.0); // 4
 pub const MENU_RADIUS: f32 = CTRL_RADIUS + MENU_PAD; // 10
 pub const MENU_W: f32 = 220.0;
+/// Text inset inside a menu row: ≥ the row radius (6), on the grid.
+pub const MENU_ITEM_PAD_X: f32 = s(2.0); // 8
 pub const TOAST_RADIUS: f32 = (LH_BODY + 2.0 * TOAST_PAD_Y) / 2.0; // 18
 
 // ── Color: Apple monochrome, light and dark. ─────────────────────────────

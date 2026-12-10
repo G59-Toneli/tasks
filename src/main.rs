@@ -5,7 +5,7 @@ mod script;
 
 use eframe::egui::{
     self, Align, Align2, Area, TextWrapMode, UiBuilder, CentralPanel, Color32, CursorIcon, Frame, Id, Key, Label, Layout,
-    Order, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
+    Order, Pos2, Rect, Response, Vec2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
 use std::collections::HashMap;
 use store::{Store, Task};
@@ -17,6 +17,14 @@ const COMPLETE_DELAY: f64 = 0.8;
 const FADE: f64 = 0.2;
 /// How long "Desfazer" stays available after deleting.
 const UNDO_SECS: f64 = 5.0;
+/// Safe triangle: while the pointer is inside it and still moving, the submenu stays open.
+/// If it rests there this long, the triangle lets go (same idea as macOS menus).
+const SAFE_DWELL: f64 = 0.35;
+/// Auto-scroll band at the top/bottom of the list while dragging.
+const SCROLL_EDGE: f32 = s(12.0); // 48
+/// Drag ghost: compact, offset down-right from the cursor.
+const GHOST_W: f32 = 320.0;
+const GHOST_OFFSET: f32 = s(3.0); // 12
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
@@ -47,6 +55,33 @@ enum Act {
     Delete(u64),
     OpenSub(u64),
     Move(u64, Option<u64>),
+    /// Drag and drop: new parent (None = main card), placed before this sibling (None = end).
+    Drop(u64, Option<u64>, Option<u64>),
+}
+
+/// A card being dragged.
+struct Drag {
+    id: u64,
+    width: f32,
+    title: String,
+    parent: Option<u64>,
+    has_children: bool,
+}
+
+/// Where the dragged card would land, and how to show it.
+#[derive(Clone, Copy)]
+struct DropAt {
+    parent: Option<u64>,
+    before: Option<u64>,
+    line: Option<(Pos2, Pos2)>, // insertion line
+    ring: Option<Rect>,         // "drop into this card"
+}
+
+/// A drawn card or sub-card, recorded each frame for drop hit-testing (display order).
+struct Slot {
+    id: u64,
+    parent: Option<u64>,
+    rect: Rect,
 }
 
 /// What the right-click menu needs to know about a card, computed before drawing it.
@@ -79,6 +114,10 @@ struct App {
     completing: HashMap<u64, f64>,
     undo: Option<(Vec<Task>, f64)>,
     show_done: bool,
+    // Drag and drop
+    drag: Option<Drag>,
+    drop_at: Option<DropAt>,
+    slots: Vec<Slot>,
     #[cfg(feature = "shot")]
     frames: u32,
 }
@@ -103,6 +142,9 @@ impl App {
             completing: HashMap::new(),
             undo: None,
             show_done: false,
+            drag: None,
+            drop_at: None,
+            slots: Vec::new(),
             #[cfg(feature = "shot")]
             frames: 0,
         };
@@ -202,7 +244,18 @@ impl App {
                     if self.editing == Some(id) {
                         self.finish_edit();
                     }
-                    if self.store.set_parent(id, parent) {
+                    // Into a card: at the end of its list. Out to the main list: on top.
+                    let before = match parent {
+                        Some(_) => None,
+                        None => self.store.ordered(None, false).first().copied(),
+                    };
+                    if self.store.move_to(id, parent, before) {
+                        self.appeared.insert(id, now);
+                        self.dirty = true;
+                    }
+                }
+                Act::Drop(id, parent, before) => {
+                    if self.store.move_to(id, parent, before) {
                         self.appeared.insert(id, now);
                         self.dirty = true;
                     }
@@ -220,14 +273,14 @@ impl App {
     fn menu_info(&self, id: u64) -> MenuInfo {
         let t = self.store.tasks.iter().find(|t| t.id == id);
         let parent = t.and_then(|t| t.parent);
-        let mut targets: Vec<(u64, String)> = self
+        let targets: Vec<(u64, String)> = self
             .store
-            .tasks
-            .iter()
-            .filter(|o| o.parent.is_none() && !o.done && o.id != id && Some(o.id) != parent)
+            .ordered(None, false) // same order as the list
+            .into_iter()
+            .filter(|o| *o != id && Some(*o) != parent)
+            .filter_map(|o| self.store.tasks.iter().find(|t| t.id == o))
             .map(|o| (o.id, o.title.clone()))
             .collect();
-        targets.sort_unstable_by(|a, b| b.0.cmp(&a.0)); // same order as the list
         MenuInfo {
             id,
             done: t.is_some_and(|t| t.done),
@@ -235,6 +288,161 @@ impl App {
             has_children: self.store.has_children(id),
             targets,
         }
+    }
+
+    /// Decides where the dragged card lands for pointer `pos`, from this frame's slots.
+    ///
+    /// Over a card: the top and bottom bands insert before/after it; the middle drops it
+    /// inside (becomes a sub-task). Over a sub-card: insert next to it in that card.
+    /// Between cards: insert in the gap. Returns None when nothing would change.
+    fn resolve_drop(&self, pos: Pos2) -> Option<DropAt> {
+        let d = self.drag.as_ref()?;
+        let can_nest = |target: u64| !d.has_children && target != d.id;
+        let half = |gap: f32| gap / 2.0;
+
+        // 1. Over a sub-card row
+        for (i, sl) in self.slots.iter().enumerate() {
+            let Some(par) = sl.parent else { continue };
+            if sl.id == d.id || !sl.rect.contains(pos) || !can_nest(par) {
+                continue;
+            }
+            let after = pos.y > sl.rect.center().y;
+            let before = if after {
+                self.slots[i + 1..].iter().find(|o| o.parent == Some(par)).map(|o| o.id)
+            } else {
+                Some(sl.id)
+            };
+            if before == Some(d.id) || (after && self.slots[i + 1..].first().is_some_and(|o| o.id == d.id)) {
+                return None; // already there
+            }
+            let y = if after { sl.rect.bottom() + half(s(1.0)) } else { sl.rect.top() - half(s(1.0)) };
+            return Some(DropAt {
+                parent: Some(par),
+                before,
+                line: Some((pos2(sl.rect.left(), y), pos2(sl.rect.right(), y))),
+                ring: None,
+            });
+        }
+
+        // 2. Over a main card, or 3. in the gaps around them
+        let mains: Vec<&Slot> = self.slots.iter().filter(|s| s.parent.is_none()).collect();
+        let (first, last) = (mains.first()?, mains.last()?);
+        let insert = |i: usize, after: bool| -> Option<DropAt> {
+            let k = if after { i + 1 } else { i }; // insertion index
+            if d.parent.is_none() {
+                if let Some(j) = mains.iter().position(|m| m.id == d.id) {
+                    if k == j || k == j + 1 {
+                        return None; // same place
+                    }
+                }
+            }
+            let r = mains[i].rect;
+            let y = if after { r.bottom() + half(CARD_GAP) } else { r.top() - half(CARD_GAP) };
+            Some(DropAt {
+                parent: None,
+                before: mains.get(k).map(|m| m.id),
+                line: Some((pos2(r.left(), y), pos2(r.right(), y))),
+                ring: None,
+            })
+        };
+        for (i, m) in mains.iter().enumerate() {
+            if !m.rect.contains(pos) {
+                continue;
+            }
+            let band = (m.rect.height() * 0.25).min(s(5.0)); // ≤ 20 pt
+            let top = pos.y < m.rect.top() + band;
+            let bottom = pos.y > m.rect.bottom() - band;
+            if !top && !bottom && can_nest(m.id) && d.parent != Some(m.id) {
+                return Some(DropAt { parent: Some(m.id), before: None, line: None, ring: Some(m.rect) });
+            }
+            if m.id == d.id {
+                return None;
+            }
+            return insert(i, bottom || (!top && pos.y > m.rect.center().y));
+        }
+        if pos.y < first.rect.top() - SECTION_GAP || pos.y > last.rect.bottom() + SECTION_GAP {
+            return None;
+        }
+        match mains.iter().position(|m| pos.y < m.rect.center().y) {
+            Some(i) => insert(i, false),
+            None => insert(mains.len() - 1, true),
+        }
+    }
+
+    fn start_drag(&mut self, id: u64, rect: Rect) {
+        if self.drag.is_some() {
+            return;
+        }
+        let Some(t) = self.store.tasks.iter().find(|t| t.id == id) else { return };
+        self.adding_sub = None;
+        self.drag = Some(Drag {
+            id,
+            width: rect.width(),
+            title: t.title.clone(),
+            parent: t.parent,
+            has_children: self.store.has_children(id),
+        });
+    }
+
+    /// Insertion line or ring, drawn over the list.
+    fn paint_drop(&self, ui: &Ui) {
+        let Some(at) = self.drop_at else { return };
+        let c = p();
+        let pt = ui.painter();
+        if let Some((a, b)) = at.line {
+            pt.line_segment([a, b], Stroke::new(2.0, c.text));
+            pt.circle_stroke(a, 3.0, Stroke::new(2.0, c.text));
+        }
+        if let Some(r) = at.ring {
+            pt.rect_stroke(r, theme::r(CARD_RADIUS), Stroke::new(2.0, c.text), egui::StrokeKind::Inside);
+        }
+    }
+
+    /// The card under the cursor: compact, lifted (the app's only other shadow), and it says
+    /// what will happen when it is dropped.
+    fn paint_ghost(&self, ctx: &egui::Context) {
+        let (Some(d), Some(pos)) = (&self.drag, ctx.pointer_hover_pos()) else { return };
+        let c = p();
+        let hint = match self.drop_at {
+            Some(DropAt { parent: Some(_), .. }) if d.parent.is_none() => Some("Vira sub-task"),
+            Some(DropAt { parent: Some(par), .. }) if d.parent != Some(par) => Some("Muda de card"),
+            Some(DropAt { parent: None, .. }) if d.parent.is_some() => Some("Vira card principal"),
+            _ => None,
+        };
+        Area::new(Id::unique("drag-ghost"))
+            .order(Order::Tooltip)
+            .interactable(false)
+            // Compact and beside the cursor: the insertion line sits at the cursor's height,
+            // so the ghost never covers it.
+            .fixed_pos({
+                let w = d.width.min(GHOST_W);
+                let right = ctx.content_rect().right() - s(2.0) - w;
+                pos2((pos.x + GHOST_OFFSET).min(right), pos.y + GHOST_OFFSET)
+            })
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(c.card)
+                    .stroke(Stroke::new(HAIRLINE, c.line))
+                    .corner_radius(r(CARD_RADIUS))
+                    .inner_margin(m(CARD_PAD))
+                    .shadow(ui.style().visuals.popup_shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(d.width.min(GHOST_W) - 2.0 * CARD_PAD);
+                        ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = CHECK_GAP;
+                            check(ui, false, CHECK_D, LH_TITLE, false);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(h) = hint {
+                                    ui.label(RichText::new(h).font(medium(FS_CAPTION)).color(c.muted));
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.label(RichText::new(&d.title).font(semibold(FS_TITLE)).color(c.text));
+                                });
+                            });
+                        });
+                    });
+            });
     }
 
     fn undo_delete(&mut self) {
@@ -301,6 +509,23 @@ impl eframe::App for App {
             }
         }
 
+        // Drag: release drops, Esc cancels.
+        if let Some(d) = &self.drag {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.drag = None;
+                self.drop_at = None;
+            } else if !ctx.input(|i| i.pointer.primary_down()) {
+                let id = d.id;
+                self.drag = None;
+                if let Some(at) = self.drop_at.take() {
+                    self.apply(vec![Act::Drop(id, at.parent, at.before)], now);
+                }
+            } else {
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+        }
+        self.slots.clear();
+
         // Keyboard
         let nothing_focused = ctx.memory(|m| m.focused().is_none());
         if nothing_focused && ctx.input(|i| i.key_pressed(Key::N) && i.modifiers.is_none()) {
@@ -336,9 +561,29 @@ impl eframe::App for App {
                 });
                 // Room so the toast never covers the last card.
                 ui.add_space(PAGE_MARGIN_Y + if self.undo.is_some() { s(12.0) } else { 0.0 });
+
+                if self.drag.is_some() {
+                    let pos = ui.ctx().pointer_hover_pos();
+                    self.drop_at = pos.and_then(|p| self.resolve_drop(p));
+                    self.paint_drop(ui);
+                    // Auto-scroll near the edges, faster the closer you get.
+                    if let Some(p) = pos {
+                        let view = ui.clip_rect();
+                        let up = (view.top() + SCROLL_EDGE - p.y) / SCROLL_EDGE;
+                        let down = (p.y - (view.bottom() - SCROLL_EDGE)) / SCROLL_EDGE;
+                        if up > 0.0 {
+                            ui.scroll_with_delta_animation(vec2(0.0, 14.0 * up.min(1.0)), egui::style::ScrollAnimation::none());
+                            ui.ctx().request_repaint();
+                        } else if down > 0.0 {
+                            ui.scroll_with_delta_animation(vec2(0.0, -14.0 * down.min(1.0)), egui::style::ScrollAnimation::none());
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
             });
         });
         self.apply(acts, now);
+        self.paint_ghost(&ctx);
         self.toast(&ctx);
 
         if self.dirty {
@@ -353,17 +598,7 @@ impl eframe::App for App {
 
 impl App {
     fn page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>, now: f64) {
-        let open: Vec<u64> = {
-            let mut v: Vec<_> = self
-                .store
-                .tasks
-                .iter()
-                .filter(|t| t.parent.is_none() && !t.done)
-                .map(|t| t.id)
-                .collect();
-            v.sort_unstable_by(|a, b| b.cmp(a)); // newest first, right under the composer
-            v
-        };
+        let open: Vec<u64> = self.store.ordered(None, false); // manual order; new ones on top
         let done: Vec<u64> = {
             let mut v: Vec<_> = self
                 .store
@@ -554,17 +789,9 @@ impl App {
         let completing = self.completing.get(&id).copied();
         let shown_done = done || completing.is_some();
         let editing = self.editing == Some(id);
-        let subs: Vec<u64> = {
-            let mut v: Vec<_> = self
-                .store
-                .tasks
-                .iter()
-                .filter(|t| t.parent == Some(id))
-                .map(|t| (t.done, t.id))
-                .collect();
-            v.sort_unstable(); // open first, then done; each in creation order
-            v.into_iter().map(|(_, i)| i).collect()
-        };
+        // Open sub-cards in manual order, then the done ones.
+        let mut subs: Vec<u64> = self.store.ordered(Some(id), false);
+        subs.extend(self.store.ordered(Some(id), true));
         let n_done = subs
             .iter()
             .filter(|s| self.store.tasks.iter().any(|t| t.id == **s && t.done))
@@ -580,9 +807,16 @@ impl App {
             let out = ((now - t0 - (COMPLETE_DELAY - FADE)) / FADE).clamp(0.0, 1.0) as f32;
             opacity = 1.0 - out;
         }
+        let dragging_me = self.drag.as_ref().is_some_and(|d| d.id == id);
+        if dragging_me {
+            opacity = 0.35; // the slot it came from
+        }
+        // Open cards can be dragged; done cards and cards being edited only take clicks.
+        let draggable = !done && !editing && completing.is_none();
+        let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
 
         let info = self.menu_info(id);
-        let resp = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
+        let resp = ui.scope_builder(UiBuilder::new().sense(sense), |ui| {
             ui.set_opacity(opacity);
             card_frame(if editing { c.line } else { Color32::TRANSPARENT }, c.card).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -647,7 +881,7 @@ impl App {
                     ui.add_space(s(3.0));
                     ui.spacing_mut().item_spacing.y = s(1.0);
                     for sid in &subs {
-                        self.sub_card(ui, *sid, acts);
+                        self.sub_card(ui, *sid, id, !done, acts);
                     }
                     if self.adding_sub == Some(id) {
                         self.sub_composer(ui, id);
@@ -658,11 +892,19 @@ impl App {
 
         attach_menu(&resp.response, &info, acts);
         let rect = resp.inner.response.rect;
-        let hovered = ui.rect_contains_pointer(rect);
+        let hovered = ui.rect_contains_pointer(rect) && self.drag.is_none();
+        if !done {
+            // Sub-card slots were pushed while drawing; the card goes before them.
+            let at = self.slots.iter().rposition(|s| s.parent != Some(id)).map_or(0, |i| i + 1);
+            self.slots.insert(at, Slot { id, parent: None, rect });
+        }
+        if draggable && resp.response.drag_started() {
+            self.start_drag(id, rect);
+        }
 
         // Hover action: add a sub-card (open top-level cards). The hit area is registered every
         // frame so the first click lands; it is painted only while the card is hovered.
-        if !shown_done && !editing {
+        if !shown_done && !editing && self.drag.is_none() {
             let r = Rect::from_min_size(
                 pos2(rect.right() - CARD_PAD - HIT, rect.top() + CARD_PAD - (HIT - LH_TITLE) / 2.0),
                 vec2(HIT, HIT),
@@ -689,12 +931,20 @@ impl App {
         }
     }
 
-    fn sub_card(&mut self, ui: &mut Ui, id: u64, acts: &mut Vec<Act>) {
+    fn sub_card(&mut self, ui: &mut Ui, id: u64, parent: u64, parent_open: bool, acts: &mut Vec<Act>) {
         let Some(idx) = self.store.tasks.iter().position(|t| t.id == id) else { return };
         let c = p();
         let editing = self.editing == Some(id);
         let info = self.menu_info(id);
-        let outer = ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| { sub_frame().show(ui, |ui| {
+        let sub_done = self.store.tasks[idx].done;
+        let draggable = parent_open && !editing;
+        let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
+        let dragging_me = self.drag.as_ref().is_some_and(|d| d.id == id);
+        let outer = ui.scope_builder(UiBuilder::new().sense(sense), |ui| {
+            if dragging_me {
+                ui.set_opacity(0.35);
+            }
+            sub_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = CHECK_GAP_SUB;
@@ -743,6 +993,12 @@ impl App {
         }) });
         attach_menu(&outer.response, &info, acts);
         let resp = outer.inner;
+        if parent_open && !sub_done {
+            self.slots.push(Slot { id, parent: Some(parent), rect: resp.response.rect });
+        }
+        if draggable && outer.response.drag_started() {
+            self.start_drag(id, resp.response.rect);
+        }
         if editing && ui.input(|i| i.pointer.any_pressed()) {
             if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
                 if !resp.response.rect.contains(pp) {
@@ -852,7 +1108,6 @@ impl App {
 /// clicks (container, title, description, checkbox), so a right-click anywhere opens it.
 fn attach_menu(resp: &Response, info: &MenuInfo, acts: &mut Vec<Act>) {
     resp.context_menu(|ui| {
-        let c = p();
         ui.set_min_width(MENU_W);
         ui.set_max_width(MENU_W);
         menu_rhythm(ui);
@@ -873,18 +1128,13 @@ fn attach_menu(resp: &Response, info: &MenuInfo, acts: &mut Vec<Act>) {
             // One level deep: a card that has sub-tasks cannot go inside another.
             let can = !info.has_children && !info.targets.is_empty();
             let label = if info.parent.is_some() { "Mover para outro card" } else { "Mover para dentro de" };
-            ui.add_enabled_ui(can, |ui| {
-                ui.menu_button(RichText::new(label).font(regular(FS_BODY)).color(c.text), |ui| {
-                    ui.set_min_width(MENU_W);
-                    ui.set_max_width(MENU_W);
-                    menu_rhythm(ui);
-                    for (tid, title) in &info.targets {
-                        if menu_item(ui, title) {
-                            acts.push(Act::Move(id, Some(*tid)));
-                        }
-                    }
+            if can {
+                move_submenu(ui, label, info, acts);
+            } else {
+                ui.add_enabled_ui(false, |ui| {
+                    menu_item(ui, label);
                 });
-            });
+            }
         }
         ui.add(egui::Separator::default().spacing(s(2.0)));
         if menu_item(ui, "Excluir") {
@@ -893,12 +1143,132 @@ fn attach_menu(resp: &Response, info: &MenuInfo, acts: &mut Vec<Act>) {
     });
 }
 
+/// Submenu state, kept between frames.
+#[derive(Clone, Copy)]
+struct SubState {
+    open: bool,
+    apex: Pos2,       // last pointer position on the row: the triangle's tip
+    still_since: f64, // when the pointer last stopped moving
+    last_pass: u64,
+    sub: Rect,        // the submenu, as drawn last frame
+}
+
+/// Is `p` inside triangle `a b c`? (sign of the three edge cross products)
+fn in_triangle(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
+    let cross = |o: Pos2, u: Pos2, v: Pos2| (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+    let (d1, d2, d3) = (cross(p, a, b), cross(p, b, c), cross(p, c, a));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+/// "Mover para…" row with a safe triangle. From the moment the pointer leaves the row, a
+/// triangle runs from that point to the submenu's near corners. Crossing other rows inside
+/// it does not close the submenu, so a diagonal move toward it always lands.
+fn move_submenu(ui: &mut Ui, label: &str, info: &MenuInfo, acts: &mut Vec<Act>) {
+    let c = p();
+    let ctx = ui.ctx().clone();
+    let sid = Id::unique(("move-submenu", info.id));
+    let pass = ctx.cumulative_pass_nr();
+    let now = ctx.input(|i| i.time);
+    let fresh = SubState { open: false, apex: Pos2::ZERO, still_since: now, last_pass: pass, sub: Rect::NOTHING };
+    let mut st: SubState = ctx.data(|d| d.get_temp(sid)).unwrap_or(fresh);
+    if st.last_pass + 1 < pass {
+        st = fresh; // the menu was closed in between: start closed
+    }
+    st.last_pass = pass;
+
+    let menu = ui.max_rect();
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), BTN_H), Sense::click());
+    let pointer = ctx.pointer_hover_pos();
+    if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+        st.still_since = now;
+    }
+    if resp.hovered() || resp.clicked() {
+        st.open = true;
+        if let Some(p) = pointer {
+            st.apex = p;
+        }
+    } else if st.open && st.sub.is_positive() {
+        let in_sub = pointer.is_some_and(|p| st.sub.contains(p));
+        let right = st.sub.left() >= menu.right();
+        let edge_x = if right { st.sub.left() } else { st.sub.right() };
+        let tri = pointer.is_some_and(|p| {
+            in_triangle(p, st.apex, pos2(edge_x, st.sub.top()), pos2(edge_x, st.sub.bottom()))
+        });
+        let resting = now - st.still_since > SAFE_DWELL;
+        let on_other_row = pointer.is_some_and(|p| menu.contains(p));
+        if !in_sub && on_other_row && (!tri || resting) {
+            st.open = false;
+        } else if tri && !resting {
+            // Check again once the dwell runs out, even if the pointer stops.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(SAFE_DWELL));
+        }
+    }
+
+    // Row: same metrics as `menu_item`, plus a chevron.
+    let pt = ui.painter();
+    if st.open || resp.hovered() {
+        pt.rect_filled(row, r(CTRL_RADIUS), c.fill);
+    }
+    pt.text(
+        pos2(row.left() + MENU_ITEM_PAD_X, row.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        regular(FS_BODY),
+        c.text,
+    );
+    let ch = pos2(row.right() - MENU_ITEM_PAD_X - 2.0, row.center().y);
+    pt.add(egui::Shape::line(
+        vec![ch + vec2(-2.0, -3.5), ch + vec2(1.5, 0.0), ch + vec2(-2.0, 3.5)],
+        Stroke::new(1.5, c.muted),
+    ));
+
+    let mut picked = false;
+    if st.open {
+        // Right of the menu if it fits, else left. First item lines up with this row.
+        let w = MENU_W + 2.0 * MENU_PAD;
+        let screen = ctx.content_rect();
+        let gap = s(1.0);
+        let right_x = menu.right() + MENU_PAD + gap;
+        let x = if right_x + w <= screen.right() - s(2.0) { right_x } else { menu.left() - MENU_PAD - gap - w };
+        let area = Area::new(sid)
+            .order(Order::Foreground)
+            .fixed_pos(pos2(x, row.top() - MENU_PAD))
+            .show(&ctx, |ui| {
+                Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(MENU_W);
+                    ui.set_max_width(MENU_W);
+                    menu_rhythm(ui);
+                    for (tid, title) in &info.targets {
+                        let b = ui.add(
+                            egui::Button::new(RichText::new(title).font(regular(FS_BODY)).color(c.text))
+                                .min_size(vec2(ui.available_width(), BTN_H)),
+                        );
+                        if b.clicked() {
+                            acts.push(Act::Move(info.id, Some(*tid)));
+                            picked = true;
+                        }
+                    }
+                });
+            });
+        ctx.move_to_top(area.response.layer_id);
+        st.sub = area.response.rect;
+    }
+    if picked {
+        st.open = false;
+        ui.close();
+    }
+    ctx.data_mut(|d| d.insert_temp(sid, st));
+}
+
 /// Rows touch (hover fill marks the row); every row, submenu included, is BTN_H tall.
 fn menu_rhythm(ui: &mut Ui) {
     ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
     let sp = ui.spacing_mut();
     sp.item_spacing.y = 0.0;
     sp.interact_size.y = BTN_H;
+    sp.button_padding = vec2(MENU_ITEM_PAD_X, CTRL_PAD_Y);
 }
 
 fn menu_item(ui: &mut Ui, label: &str) -> bool {

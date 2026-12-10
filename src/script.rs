@@ -53,6 +53,18 @@ pub fn inject(frame: u32, raw: &mut RawInput) {
                 modifiers: Modifiers::default(),
             });
         }
+        // Drag: press, move in steps, release.
+        ("down" | "up", 0) => {
+            let mut it = arg.split_whitespace().map(|v| v.parse::<f32>().unwrap());
+            let pos = pos2(it.next().unwrap(), it.next().unwrap());
+            raw.events.push(Event::PointerMoved(pos));
+            raw.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: cmd == "down",
+                modifiers: Modifiers::default(),
+            });
+        }
         ("move", 0) => {
             let mut it = arg.split_whitespace().map(|v| v.parse::<f32>().unwrap());
             raw.events.push(Event::PointerMoved(pos2(it.next().unwrap(), it.next().unwrap())));
